@@ -1,78 +1,106 @@
+import os
+import glob
 import cv2
+import torch
 import numpy as np
-import matplotlib.pyplot as plt
+import pandas as pd
+from depth_anything_v2.dpt import DepthAnythingV2
 
-# === 1. Медианный фильтр (видеопоток с камеры) ===
-def median_filter_camera(kernel_size=5):
-    cap = cv2.VideoCapture(0)
-    if not cap.isOpened():
-        print("Не удалось открыть камеру")
-        return
-    print("Нажмите 'q' для выхода")
+device = "cuda" if torch.cuda.is_available() else "cpu"
 
-    while True:
-        ret, frame = cap.read()
-        if not ret:
-            break
-        filtered = cv2.medianBlur(frame, kernel_size)
-        cv2.imshow("Original", frame)
-        cv2.imshow("Median Filtered", filtered)
-        if cv2.waitKey(1) & 0xFF == ord('q'):
-            break
+model = DepthAnythingV2(
+    encoder="vits",
+    features=64,
+    out_channels=[48, 96, 192, 384]
+)
+state = torch.load("depth_anything_v2_vits.pth", map_location=device)
+model.load_state_dict(state)
+model.to(device).eval()
 
-    cap.release()
-    cv2.destroyAllWindows()
+folder = "aruco_images_2"
+image_files = sorted(glob.glob(os.path.join(folder, "*.*")))
 
-# === 2–6. Обработка изображения ===
-def process_image(image_path):
-    img = cv2.imread(image_path)
-    if img is None:
-        raise FileNotFoundError("Изображение не найдено")
+fx = 933.0
+fy = 945.0
+cx = 472.86
+cy = 604.33
+camera_matrix = np.array([[fx, 0, cx],
+                           [0, fy, cy],
+                           [0, 0, 1]], dtype=np.float32)
+dist_coeffs = np.zeros(5, dtype=np.float32)
+marker_size = 0.05
 
-    # Гауссово размытие
-    blurred = cv2.GaussianBlur(img, (5, 5), 0)
+aruco_dict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_250)
+params = cv2.aruco.DetectorParameters()
+detector = cv2.aruco.ArucoDetector(aruco_dict, params)
 
-    # Повышение резкости — метод свертки
-    kernel = np.array([[0, -1, 0],
-                       [-1, 5, -1],
-                       [0, -1, 0]])
-    sharpened = cv2.filter2D(img, -1, kernel)
+rows = []
 
-    # Маска нерезкости
-    blurred_for_mask = cv2.GaussianBlur(img, (5, 5), 0)
-    sharpened_unsharp = cv2.addWeighted(img, 1.5, blurred_for_mask, -0.5, 0)
+for image_path in image_files:
+    img_bgr = cv2.imread(image_path)
+    if img_bgr is None:
+        continue
+    img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
 
-    # Оператор Собеля
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    sobel = cv2.Sobel(gray, cv2.CV_64F, 1, 1, ksize=5)
-    sobel = cv2.convertScaleAbs(sobel)
-    sobel_color = cv2.cvtColor(sobel, cv2.COLOR_GRAY2BGR)
+    with torch.no_grad():
+        depth_metric = model.infer_image(img_rgb)
 
-    # Собственный фильтр
-    custom_kernel = np.array([[-1, -1, -1],
-                              [2, 2, 2],
-                              [-1, -1, -1]])
-    custom_filtered = cv2.filter2D(img, -1, custom_kernel)
+    depth_metric = np.array(depth_metric)
+    depth_rel = (depth_metric - depth_metric.min()) / (depth_metric.max() - depth_metric.min() + 1e-8)
 
-    # Комбинирование
-    combined = cv2.addWeighted(blurred, 0.5, sobel_color, 0.5, 0)
-    combined = cv2.addWeighted(combined, 0.5, sharpened_unsharp, 0.5, 0)
+    corners, ids, _ = detector.detectMarkers(img_rgb)
+    if ids is None:
+        continue
 
-    # Отображение результатов
-    show_images(img, blurred, sobel_color, sharpened_unsharp, combined,
-                sharpened, custom_filtered)
+    ids_flat = ids.flatten()
+    order = np.argsort(ids_flat)
+    ids_flat = ids_flat[order]
+    corners = [corners[i] for i in order]
 
-def show_images(original, blurred, edges, sharpened, combined, sharpened_conv, custom):
-    plt.figure(figsize=(14, 8))
-    titles = ["Оригинал", "Гауссово размытие", "Собель (границы)",
-              "Резкость (unsharp)", "Комбинация", "Резкость (kernel)", "Собственный фильтр"]
-    images = [original, blurred, edges, sharpened, combined, sharpened_conv, custom]
+    ids_flat = ids_flat[:3]
+    corners = corners[:3]
 
-    for i, (title, img) in enumerate(zip(titles, images)):
-        plt.subplot(2, 4, i + 1)
-        plt.title(title)
-        plt.imshow(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
-        plt.axis('off')
+    for i, mid in enumerate(ids_flat):
+        pts = corners[i][0]
 
-    plt.tight_layout()
-    plt.show()
+        obj = np.array([
+            [-marker_size / 2, marker_size / 2, 0],
+            [marker_size / 2, marker_size / 2, 0],
+            [marker_size / 2, -marker_size / 2, 0],
+            [-marker_size / 2, -marker_size / 2, 0],
+        ], dtype=np.float32)
+
+        ok, rvec, tvec = cv2.solvePnP(obj, pts, camera_matrix, dist_coeffs)
+        if not ok:
+            continue
+
+        d_cv = float(np.linalg.norm(tvec))
+        cx_pix = int(np.mean(pts[:, 0]))
+        cy_pix = int(np.mean(pts[:, 1]))
+        d_metric = float(depth_metric[cy_pix, cx_pix])
+        d_rel = float(depth_rel[cy_pix, cx_pix])
+
+        rows.append([
+            os.path.basename(image_path),
+            int(mid),
+            round(d_metric, 3),
+            round(d_cv, 3),
+            round(d_rel, 3)
+        ])
+
+df = pd.DataFrame(rows, columns=["Image", "MarkerID", "DepthAnything_m", "OpenCV_m", "RelativeDepth"])
+print(df.to_string(index=False))
+
+results = {}
+for img in df["Image"].unique():
+    sub = df[df["Image"] == img].sort_values("MarkerID")
+    if len(sub) >= 3:
+        d1, d2, d3 = sub["OpenCV_m"].values[:3]
+        r1, r2, r3 = sub["RelativeDepth"].values[:3]
+        ratio_cv = (d1 - d2) / (d2 - d3)
+        ratio_rel = (r1 - r2) / (r2 - r3)
+        results[img] = (round(ratio_cv, 3), round(ratio_rel, 3))
+
+print("\nОтношения (1-2)/(2-3):")
+for img, (cv_r, rel_r) in results.items():
+    print(f"{img}: OpenCV={cv_r}, RelativeDepth={rel_r}")
